@@ -2191,6 +2191,43 @@ pub fn get_editor_for_file(self: *Self, file_path: []const u8) ?*ed.Editor {
     return null;
 }
 
+/// A watched project file changed on disk. Reload the matching open buffer if
+/// it has no unsaved changes, recording the pre-reload content as an undo node.
+pub fn file_changed_on_disk(self: *Self, abs_path: []const u8) void {
+    const file_path = project_relative_path(abs_path);
+    const buffer = self.buffer_manager.get_buffer_for_file(file_path) orelse
+        self.buffer_manager.get_buffer_for_file(abs_path) orelse return;
+    if (buffer.is_dirty() or buffer.is_hidden() or buffer.is_ephemeral()) return;
+    const now = root.get_now();
+    if (self.get_editor_for_file(buffer.get_file_path())) |editor| {
+        editor.external_reload(now) catch |e| {
+            const logger = log.logger("reload");
+            defer logger.deinit();
+            logger.err("external_reload", e);
+            return;
+        };
+    } else {
+        // minimal undo meta: two empty cursel arrays
+        buffer.store_undo(&[_]u8{ 0x82, 0x80, 0x80 }) catch {};
+        buffer.refresh_from_file(root.get_io(), now) catch |e| {
+            const logger = log.logger("reload");
+            defer logger.deinit();
+            logger.err("refresh_from_file", e);
+            return;
+        };
+    }
+    tui.need_render(@src());
+}
+
+fn project_relative_path(abs_path: []const u8) []const u8 {
+    const project = tp.env.get().str("project");
+    if (project.len > 0 and abs_path.len > project.len + 1 and
+        std.mem.startsWith(u8, abs_path, project) and
+        (abs_path[project.len] == '/' or abs_path[project.len] == '\\'))
+        return abs_path[project.len + 1 ..];
+    return abs_path;
+}
+
 pub fn get_view_for_file(self: *Self, file_path: []const u8) ?usize {
     for (self.views.widgets.items, 0..) |*view, n| {
         const editor = view.widget.get("editor") orelse continue;

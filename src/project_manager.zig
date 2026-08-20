@@ -710,6 +710,9 @@ const Process = struct {
             return;
         }
 
+        // also forward in-project file changes so the tui can reload open buffers
+        self.parent.send(.{ "FW", "change", abs_path, event_type, object_type }) catch {};
+
         // an ignore file still invalidates the ruleset even when it is itself
         // excluded, as .git/info/exclude always is
         if (match.project.is_ignore_file(match.rel_path))

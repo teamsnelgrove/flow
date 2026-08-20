@@ -26,6 +26,7 @@ const MessageFilter = @import("MessageFilter.zig");
 const MainView = @import("mainview.zig");
 const IdleAction = @import("config").IdleAction;
 const DbusClient = @import("DbusClient.zig");
+const control_socket = @import("control_socket.zig");
 
 // exports for unittesting
 pub const exports = struct {
@@ -106,6 +107,7 @@ alt_scroll_: bool = false,
 jump_mode_: bool = false,
 
 auto_run_timer: ?tp.Cancellable = null,
+control_socket_pid: ?tp.pid = null,
 
 dbus_client: if (build_options.gui and builtin.os.tag != .windows and builtin.os.tag != .macos)
     ?DbusClient
@@ -270,7 +272,25 @@ fn init(allocator: Allocator) InitError!*Self {
         self.logger.print("session restored", .{});
     }
     self.start_config_watcher();
+    self.start_control_socket();
     return self;
+}
+
+fn start_control_socket(self: *Self) void {
+    const path = tp.env.get().str("listen_socket");
+    if (path.len == 0) return;
+    self.control_socket_pid = control_socket.start(self.allocator, path) catch |e| ret: {
+        self.logger.print_err("control_socket", "failed to listen on {s}: {t}", .{ path, e });
+        break :ret null;
+    };
+}
+
+fn stop_control_socket(self: *Self) void {
+    if (self.control_socket_pid) |*pid| {
+        pid.send(.{"shutdown"}) catch {};
+        pid.deinit();
+        self.control_socket_pid = null;
+    }
 }
 
 fn init_input_namespace(self: *Self) InitError!void {
@@ -348,6 +368,7 @@ fn deinit(self: *Self) void {
         dbc.deinit();
         self.dbus_client = null;
     };
+    self.stop_control_socket();
     self.deinit_stdio_capture();
     if (self.auto_run_timer) |*t| {
         t.cancel() catch {};
@@ -524,11 +545,16 @@ fn receive_safe(self: *Self, from: tp.pid_ref, m: tp.message) !void {
         return command.execute(cmd_id, command.get_name(cmd_id) orelse "(unknown)", ctx) catch |e| self.logger.err("command", e);
     }
 
+    var rctl_conn: []const u8 = undefined;
+    if (try m.match(.{ "RCTL", tp.extract(&rctl_conn), tp.extract(&cmd), tp.extract_cbor(&arg) }))
+        return self.handle_remote_command(from, rctl_conn, cmd, arg);
+
     if (try m.match(.{ "dbus", tp.more }))
         return if (@TypeOf(self.dbus_client) != void) if (self.dbus_client) |*dbc|
             dbc.receive(from, m);
 
     if (try m.match(.{"quit"})) {
+        self.stop_control_socket();
         config_watcher.shutdown();
         project_manager.shutdown();
         return;
@@ -743,11 +769,17 @@ fn receive_safe(self: *Self, from: tp.pid_ref, m: tp.message) !void {
     if (try m.match(.{ "line_number_mode", tp.more })) // drop broadcast messages
         return;
 
-    if (try m.match(.{ "FW", "change", tp.more })) // project file watcher events
+    var fw_path: []const u8 = undefined;
+    if (try m.match(.{ "FW", "change", tp.extract(&fw_path), tp.more })) { // project file watcher events
+        if (mainview()) |mv| mv.file_changed_on_disk(fw_path);
         return;
+    }
 
-    if (try m.match(.{ "FW", "rename", tp.more })) // project file watcher events
+    var fw_renamed_to: []const u8 = undefined;
+    if (try m.match(.{ "FW", "rename", tp.extract(&fw_path), tp.extract(&fw_renamed_to), tp.more })) { // project file watcher events
+        if (mainview()) |mv| mv.file_changed_on_disk(fw_renamed_to);
         return;
+    }
 
     var changed_path: []const u8 = undefined;
     if (try m.match(.{ "CFG", "change", tp.extract(&changed_path), tp.more })) {
@@ -763,6 +795,44 @@ fn receive_safe(self: *Self, from: tp.pid_ref, m: tp.message) !void {
     }
 
     return tp.unexpected(m);
+}
+
+fn handle_remote_command(self: *Self, from: tp.pid_ref, conn: []const u8, name: []const u8, args: []const u8) !void {
+    if (std.mem.eql(u8, name, "session_info"))
+        return self.send_session_info(from, conn) catch |e| {
+            self.logger.err("session_info", e);
+            try from.send(.{ "RCTL", conn, "error", "session_info failed" });
+        };
+    var ctx: cmds.Ctx = .empty();
+    ctx.args = .{ .buf = args };
+    command.executeName(name, ctx) catch {
+        try from.send(.{ "RCTL", conn, "error", tp.error_text() });
+        return;
+    };
+    try from.send(.{ "RCTL", conn, "ok" });
+}
+
+fn send_session_info(self: *Self, from: tp.pid_ref, conn: []const u8) !void {
+    var cb: std.Io.Writer.Allocating = .init(self.allocator);
+    defer cb.deinit();
+    const writer = &cb.writer;
+    const editor = get_active_editor();
+    try cbor.writeMapHeader(writer, 6);
+    try cbor.writeValue(writer, "project");
+    try cbor.writeValue(writer, tp.env.get().str("project"));
+    try cbor.writeValue(writer, "file");
+    try cbor.writeValue(writer, if (editor) |e| e.file_path orelse "" else "");
+    try cbor.writeValue(writer, "line");
+    try cbor.writeValue(writer, if (editor) |e| e.get_primary().cursor.row + 1 else 0);
+    try cbor.writeValue(writer, "col");
+    try cbor.writeValue(writer, if (editor) |e| e.get_primary().cursor.col + 1 else 0);
+    try cbor.writeValue(writer, "line_count");
+    try cbor.writeValue(writer, if (editor) |e| if (e.buffer) |b| b.root.lines() else 0 else 0);
+    try cbor.writeValue(writer, "dirty");
+    try cbor.writeValue(writer, if (editor) |e| if (e.buffer) |b| b.is_dirty() else false else false);
+    const json = try cbor.toJsonAlloc(self.allocator, cb.written());
+    defer self.allocator.free(json);
+    try from.send(.{ "RCTL", conn, "result", json });
 }
 
 fn render(self: *Self) void {

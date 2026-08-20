@@ -84,6 +84,7 @@ pub fn main(init: std.process.Init) anyerror!void {
             .no_syntax = "Disable syntax highlighting",
             .syntax_report_timing = "Report syntax highlighting time",
             .exec = "Execute a command on startup",
+            .listen = "Listen for commands on a unix socket at the given path",
             .literal = "Disable :LINE and +LINE syntax",
             .scratch = "Open a scratch (temporary) buffer on start",
             .new_file = "Create a new untitled file on start",
@@ -93,7 +94,7 @@ pub fn main(init: std.process.Init) anyerror!void {
             .class = "Set window class",
         };
 
-        pub const formats = .{ .frame_rate = "num", .trace_level = "num", .exec = "cmds", .class = "name" };
+        pub const formats = .{ .frame_rate = "num", .trace_level = "num", .exec = "cmds", .class = "name", .listen = "path" };
 
         pub const switches = .{
             .project = 'p',
@@ -127,6 +128,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         no_syntax: bool,
         syntax_report_timing: bool,
         exec: ?[]const u8,
+        listen: ?[]const u8,
         literal: bool,
         scratch: bool,
         new_file: bool,
@@ -257,6 +259,7 @@ pub fn main(init: std.process.Init) anyerror!void {
     env.proc_set("log", log_proc.ref());
     if (args.language) |s| env.str_set("language", s);
     if (args.class) |s| env.str_set("window-class", s);
+    if (args.listen) |s| env.str_set("listen_socket", s);
 
     var eh = thespian.make_exit_handler({}, print_exit_status);
     const tui_proc = try tui.spawn(a, &ctx, &eh, env);

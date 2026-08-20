@@ -6304,6 +6304,21 @@ pub const Editor = struct {
     }
     pub const reload_file_meta: Meta = .{ .description = "Reload file" };
 
+    /// Reload a clean buffer after its backing file changed on disk. The
+    /// pre-reload content is pushed as an undo node so external (e.g. agent)
+    /// edits stay in the undo history.
+    pub fn external_reload(self: *Self, now: std.Io.Timestamp) !void {
+        const buffer = self.buffer orelse return;
+        if (buffer.is_dirty()) return;
+        var sfa = std.heap.stackFallback(512, self.allocator);
+        const sfa_allocator = sfa.get();
+        const meta = try self.store_undo_meta(sfa_allocator);
+        defer sfa_allocator.free(meta);
+        buffer.store_undo(meta) catch {};
+        try buffer.refresh_from_file(root_mod.get_io(), now);
+        self.clamp(now);
+    }
+
     pub const SaveOption = enum { default, format, no_format };
 
     pub fn toggle_auto_save(self: *Self, _: Context) Result {
